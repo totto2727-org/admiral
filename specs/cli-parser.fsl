@@ -1,0 +1,271 @@
+// Formal specification of Admiral's CLI resolution, field-editor lifecycle,
+// command dispatch, and shell completion contract.
+// Mirrors src/context.mbt, src/runner.mbt, src/field_editor.mbt, and src/completion.mbt:
+// - Value precedence: interactive > argv > env > config > default > absent
+// - Execution lifecycle: config load -> parse -> help or root/sub editors -> dispatch
+// - Field editors: run in scope order (root global options -> root positionals -> subcommand),
+//   propagate global root option edits to subcommands, preserve current value on None,
+//   fail if a required field remains absent or an editor raises
+// - Completion: pure rendering for Bash, Zsh, and Fish without executing handlers
+
+@requirement("REQ-ADM-000", "Admiral CLI precedence, field-editor lifecycle, dispatch, and shell completion contract")
+spec CliParser {
+  enum Phase {
+    Idle,
+    Parsed,
+    RootEdited,
+    SubEdited,
+    Dispatched,
+    HelpPrinted,
+    Failed
+  }
+
+  enum ValueSource {
+    SrcNone,
+    SrcDefault,
+    SrcConfig,
+    SrcEnv,
+    SrcArgv,
+    SrcInteractive
+  }
+
+  enum EditorResult {
+    KeepCurrent,
+    SetValue,
+    RaiseError
+  }
+
+  enum Shell {
+    Bash,
+    Zsh,
+    Fish
+  }
+
+  state {
+    phase: Phase,
+    has_root_run: Bool,
+    has_subcommand: Bool,
+    sub_has_run: Bool,
+    field_required: Bool,
+    has_argv: Bool,
+    has_env: Bool,
+    has_config: Bool,
+    has_default: Bool,
+    resolved_source: ValueSource,
+    sub_global_synced: Bool,
+    handler_invoked: Bool,
+    last_completion: Shell,
+    completion_rendered: Bool
+  }
+
+  init {
+    phase = Idle
+    has_root_run = true
+    has_subcommand = false
+    sub_has_run = true
+    field_required = false
+    has_argv = false
+    has_env = false
+    has_config = false
+    has_default = false
+    resolved_source = SrcNone
+    sub_global_synced = false
+    handler_invoked = false
+    last_completion = Bash
+    completion_rendered = false
+  }
+
+  @requirement("REQ-ADM-001", "Parse argv/env/config/default with strict precedence argv > env > config > default, or print help when neither subcommand nor root handler is present")
+  action parse(
+  root_run: Bool,
+  sub_selected: Bool,
+  sub_run: Bool,
+  required: Bool,
+  argv_set: Bool,
+  env_set: Bool,
+  config_set: Bool,
+  default_set: Bool
+  ) {
+    requires phase == Idle
+    has_root_run = root_run
+    has_subcommand = sub_selected
+    sub_has_run = sub_run
+    field_required = required
+    has_argv = argv_set
+    has_env = env_set
+    has_config = config_set
+    has_default = default_set
+    sub_global_synced = false
+    handler_invoked = false
+
+    if argv_set {
+      resolved_source = SrcArgv
+    }
+
+    else {
+      if env_set {
+        resolved_source = SrcEnv
+      }
+
+      else {
+        if config_set {
+          resolved_source = SrcConfig
+        }
+
+        else {
+          if default_set {
+            resolved_source = SrcDefault
+          }
+
+          else {
+            resolved_source = SrcNone
+          }
+        }
+      }
+    }
+
+    if not sub_selected and not root_run {
+      phase = HelpPrinted
+    }
+
+    else {
+      phase = Parsed
+    }
+
+    ensures phase == Parsed or phase == HelpPrinted
+  }
+
+  @requirement("REQ-ADM-002", "Run root field editors before subcommand editors; None retains current value, Some overrides and propagates global root options, RaiseError aborts without dispatch")
+  action run_root_editor(res: EditorResult, is_global_option: Bool) {
+    requires phase == Parsed
+    if res == RaiseError {
+      phase = Failed
+    }
+
+    else {
+      if res == SetValue {
+        resolved_source = SrcInteractive
+        if is_global_option and has_subcommand {
+          sub_global_synced = true
+        }
+      }
+
+      if field_required and resolved_source == SrcNone {
+        phase = Failed
+      }
+
+      else {
+        phase = RootEdited
+      }
+    }
+
+    ensures phase == RootEdited or phase == Failed
+  }
+
+  @requirement("REQ-ADM-003", "Run subcommand field editors after root editors when a subcommand is selected")
+  action run_sub_editor(res: EditorResult) {
+    requires phase == RootEdited and has_subcommand
+    if res == RaiseError {
+      phase = Failed
+    }
+
+    else {
+      if res == SetValue {
+        resolved_source = SrcInteractive
+      }
+
+      if field_required and resolved_source == SrcNone {
+        phase = Failed
+      }
+
+      else {
+        phase = SubEdited
+      }
+    }
+
+    ensures phase == SubEdited or phase == Failed
+  }
+
+  @requirement("REQ-ADM-004", "Dispatch root or subcommand handler only after editors succeed and required values are present")
+  action dispatch() {
+    requires(phase == RootEdited and not has_subcommand) or(phase == SubEdited and has_subcommand)
+    if has_subcommand {
+      if sub_has_run {
+        handler_invoked = true
+        phase = Dispatched
+      }
+
+      else {
+        phase = Failed
+      }
+    }
+
+    else {
+      if has_root_run {
+        handler_invoked = true
+        phase = Dispatched
+      }
+
+      else {
+        phase = Failed
+      }
+    }
+
+    ensures phase == Dispatched or phase == Failed
+  }
+
+  @requirement("REQ-ADM-005", "Render Bash, Zsh, or Fish completion without invoking command handlers")
+  action render_completion(shell: Shell) {
+    requires phase == Idle
+    last_completion = shell
+    completion_rendered = true
+    ensures phase == Idle and not handler_invoked
+  }
+
+  @requirement("REQ-ADM-006", "Reset CLI execution state between invocations")
+  action reset() {
+    requires phase == Dispatched or phase == HelpPrinted or phase == Failed
+    phase = Idle
+    resolved_source = SrcNone
+    sub_global_synced = false
+    handler_invoked = false
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-ADM-INV-001", "Argv takes precedence over env, config, and default before interactive overrides")
+  invariant ArgvPrecedence {
+    (phase == Parsed and has_argv) => resolved_source == SrcArgv
+  }
+
+  @requirement("REQ-ADM-INV-002", "Config is used only when both argv and env are absent")
+  invariant ConfigFallbackPrecedence {
+    (phase == Parsed and not has_argv and not has_env and has_config) => resolved_source == SrcConfig
+  }
+
+  @requirement("REQ-ADM-INV-003", "Edited and dispatched phases never proceed with a missing required field, and handlers only run on dispatch")
+  invariant SafeDispatch {
+    ((phase == RootEdited or phase == SubEdited or phase == Dispatched) =>(
+    not field_required or resolved_source != SrcNone
+    )) and(handler_invoked => phase == Dispatched)
+  }
+
+  @requirement("REQ-ADM-INV-004", "Help is printed only when no subcommand and no root handler exist")
+  invariant HelpOnlyWhenNoHandler {
+    phase == HelpPrinted =>(not has_subcommand and not has_root_run and not handler_invoked)
+  }
+
+  @requirement("REQ-ADM-002", "An interactive editor can supply a missing required field and reach dispatch")
+  reachable ReachInteractiveSatisfiesRequired {
+    phase == Dispatched and field_required and resolved_source == SrcInteractive and handler_invoked
+  }
+
+  @requirement("REQ-ADM-002", "Global root option edit propagates to a selected subcommand")
+  reachable ReachGlobalRootEditPropagated {
+    phase == Dispatched and has_subcommand and sub_global_synced and handler_invoked
+  }
+
+  @requirement("REQ-ADM-005", "Completion rendering is reachable for Fish without dispatching")
+  reachable ReachFishCompletion {
+    phase == Idle and completion_rendered and last_completion == Fish and not handler_invoked
+  }
+}
